@@ -39,6 +39,11 @@ import org.apache.spark.sql.rapids.GpuTaskMetrics
  */
 sealed trait TryAcquireResult
 
+private[rapids] case class GpuSemaphoreState(
+    activeTasks: Long,
+    waitingTasks: Int,
+    maxConcurrentTasks: Int)
+
 /**
  * The Semaphore was successfully acquired.
  */
@@ -251,6 +256,15 @@ object GpuSemaphore {
       getInstance.releaseIfNecessary(context)
     }
   }
+
+  /**
+   * Returns a snapshot of the current GPU semaphore pressure.
+   *
+   * This should be used for opportunistic work that can be skipped, not for correctness or
+   * admission control.
+   */
+  private[rapids] def getGpuPressureState: GpuSemaphoreState =
+    getInstance.getGpuPressureState
 
   /**
    * Dumps the stack traces for any tasks that have accessed the GPU semaphore
@@ -535,6 +549,8 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
 
   // Executor-wide manager to track GPU bubble time metrics for all non-GPU workloads.
   private val bubbleTimerMgr = GpuBubbleTimerManager.getInstance
+
+  def getGpuPressureState: GpuSemaphoreState = semaphore.getGpuPressureState
 
   // Get the last time this task acquired & released the semaphore
   private def lastSemAcqAndRelTime(context: TaskContext): (Long, Long) = {

@@ -176,8 +176,17 @@ abstract class GpuShuffleExchangeExecBase(
     child: SparkPlan) extends Exchange with ShimUnaryExecNode with GpuExec {
   import GpuMetric._
 
-  private lazy val kudoMode = RapidsConf.ShuffleKudoMode.withName(
-    RapidsConf.SHUFFLE_KUDO_WRITE_MODE.get(child.conf))
+  private lazy val usesKudoCompression = gpuOutputPartitioning.usesKudoCompression
+  private lazy val kudoMode = {
+    val configured = RapidsConf.ShuffleKudoMode.withName(
+      RapidsConf.SHUFFLE_KUDO_WRITE_MODE.get(child.conf))
+    // Compressed batches reach the serializer as pre-serialized Kudo records.
+    if (usesKudoCompression) {
+      RapidsConf.ShuffleKudoMode.GPU
+    } else {
+      configured
+    }
+  }
   private lazy val useKudo = RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.get(child.conf)
   private lazy val kudoBufferCopyMeasurementEnabled = RapidsConf
     .SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED
@@ -223,7 +232,11 @@ abstract class GpuShuffleExchangeExecBase(
     NUM_PARTITIONS -> createMetric(ESSENTIAL_LEVEL, DESCRIPTION_NUM_PARTITIONS),
     NUM_OUTPUT_ROWS -> createMetric(ESSENTIAL_LEVEL, DESCRIPTION_NUM_OUTPUT_ROWS),
     NUM_OUTPUT_BATCHES -> createMetric(MODERATE_LEVEL, DESCRIPTION_NUM_OUTPUT_BATCHES),
-    COPY_TO_HOST_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_COPY_TO_HOST_TIME)
+    COPY_TO_HOST_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_COPY_TO_HOST_TIME),
+    KUDO_COMPRESSED_BATCHES ->
+      createMetric(MODERATE_LEVEL, DESCRIPTION_KUDO_COMPRESSED_BATCHES),
+    KUDO_UNCOMPRESSED_BATCHES ->
+      createMetric(MODERATE_LEVEL, DESCRIPTION_KUDO_UNCOMPRESSED_BATCHES)
   ) ++ additionalMetrics
 
   override def getOpTimeNewMetric: Option[GpuMetric] = allMetrics.get(OP_TIME_NEW_SHUFFLE_READ)

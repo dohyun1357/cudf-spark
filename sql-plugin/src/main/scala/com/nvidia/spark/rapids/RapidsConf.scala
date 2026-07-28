@@ -2382,6 +2382,16 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.rapids.gpu.coreDump.pipePattern")
     .stringConf
     .createWithDefault("none")
 
+  val SHUFFLE_COMPRESSION_ENABLED = conf("spark.rapids.shuffle.compression.enabled")
+    .doc("Enable adaptive nvcomp ZSTD compression for Kudo-serialized shuffle data. " +
+      "Compression is considered independently for each sufficiently large batch and is " +
+      "skipped when current GPU semaphore or memory pressure makes a regression likely. " +
+      "Larger batches tolerate more concurrent GPU work. This currently applies to the " +
+      "RAPIDS Shuffle Manager MULTITHREADED mode with Kudo GPU reads.")
+    .startupOnly()
+    .booleanConf
+    .createWithDefault(false)
+
 val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.rapids.shuffle.compression.lz4.chunkSize")
     .doc("A configurable chunk size to use when compressing with LZ4.")
     .internal()
@@ -3855,6 +3865,8 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
   lazy val shuffleMaxMetadataSize: Long = get(SHUFFLE_MAX_METADATA_SIZE)
 
   lazy val shuffleCompressionCodec: String = get(SHUFFLE_COMPRESSION_CODEC)
+
+  lazy val shuffleCompressionEnabled: Boolean = get(SHUFFLE_COMPRESSION_ENABLED)
 
   lazy val shuffleCompressionLz4ChunkSize: Long = get(SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE)
 

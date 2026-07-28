@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -35,7 +35,9 @@ class PrioritySemaphoreSuite extends AnyFunSuite {
   test("acquire and release should work correctly") {
     val semaphore = new TestPrioritySemaphore(1, 0)
 
+    assertResult(GpuSemaphoreState(0, 0, 0))(semaphore.getGpuPressureState)
     assert(semaphore.tryAcquire(1, 0, () => false, 0))
+    assertResult(GpuSemaphoreState(1, 0, 0))(semaphore.getGpuPressureState)
 
     val t = new Thread(() => {
       try {
@@ -49,11 +51,13 @@ class PrioritySemaphoreSuite extends AnyFunSuite {
     t.start()
 
     Thread.sleep(100)
+    assertResult(GpuSemaphoreState(1, 1, 0))(semaphore.getGpuPressureState)
     t.interrupt()
 
     semaphore.release(1)
 
     t.join(1000)
+    assertResult(0)(semaphore.getGpuPressureState.waitingTasks)
   }
 
   test("multiple threads should handle permits and priority correctly") {
@@ -133,13 +137,16 @@ class PrioritySemaphoreSuite extends AnyFunSuite {
     
     // First two tasks should succeed
     assert(semaphore.tryAcquire(10, 0, () => false, 0))
+    assertResult(1)(semaphore.getGpuPressureState.activeTasks)
     assert(semaphore.tryAcquire(10, 0, () => false, 1))
+    assertResult(2)(semaphore.getGpuPressureState.activeTasks)
     
     // Third task should fail due to concurrent GPU task limit, even though permits available
     assert(!semaphore.tryAcquire(10, 0, () => false, 2))
     
     // Release one task, now third task should succeed
     semaphore.release(10)
+    assertResult(1)(semaphore.getGpuPressureState.activeTasks)
     assert(semaphore.tryAcquire(10, 0, () => false, 2))
     
     // Clean up
