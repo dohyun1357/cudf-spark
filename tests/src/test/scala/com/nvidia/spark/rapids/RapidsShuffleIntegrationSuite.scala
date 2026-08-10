@@ -78,7 +78,8 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
   private def createSessionWithConfig(
       maxBufferSize: String,
       compressionCodec: Option[String] = null,
-      batchSize: String = "5m"): Unit = {
+      batchSize: String = "5m",
+      kudoCodec: Option[String] = None): Unit = {
     if (spark != null) {
       spark.stop()
     }
@@ -121,6 +122,14 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
       }
     }
     // When compressionCodec is null, don't set any compression config (use Spark defaults)
+
+    // Device-side kudo payload compression. Enabling the codec is the whole opt-in: it also
+    // forces GPU kudo slicing and makes the shuffle manager skip Spark's host codec on BOTH
+    // the write and read sides. Exercising it here, through the real threaded writer and
+    // reader, is what proves those two sides agree.
+    kudoCodec.foreach { c =>
+      conf.set("spark.rapids.shuffle.kudo.serializer.compression.codec", c)
+    }
 
     spark = SparkSession.builder().config(conf).getOrCreate()
 
@@ -260,13 +269,15 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
    *
    * @param codec Compression codec name (lz4, snappy, zstd) or None for no compression
    */
-  private def runMultiSegmentShuffleTest(codec: Option[String]): Unit = {
+  private def runMultiSegmentShuffleTest(codec: Option[String],
+      kudoCodec: Option[String] = None): Unit = {
     // Use small batch size (1MB) to force multiple segments per shuffle task
     // With 6MB max buffer, data will stay in memory
     createSessionWithConfig(
       maxBufferSize = "6m",
       compressionCodec = codec,
-      batchSize = "1m"  // Small batch = more segments
+      batchSize = "1m",  // Small batch = more segments
+      kudoCodec = kudoCodec
     )
 
     // Assert the compression configuration is as expected
@@ -331,6 +342,80 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
 
   test("multi-segment shuffle with zstd compression") {
     runMultiSegmentShuffleTest(Some("zstd"))
+  }
+
+  // ============================================================================
+  // Device-side (nvcomp) kudo payload compression
+  //
+  // These run the same join/groupBy through the real RapidsShuffleManager, so they cover
+  // what the serializer round-trip tests cannot: the threaded writer and reader agreeing
+  // about whether Spark's host codec was applied. Host compression is left ON (lz4) so the
+  // bypass is actually doing something -- if the write side skipped it and the read side did
+  // not, the reader would feed raw KUD0/KUDZ bytes to an lz4 stream and fail here.
+  // ============================================================================
+
+  test("multi-segment shuffle with GPU kudo zstd payload compression") {
+    runMultiSegmentShuffleTest(Some("lz4"), kudoCodec = Some("zstd"))
+  }
+
+  test("multi-segment shuffle with GPU kudo lz4 payload compression") {
+    // lz4 measures near 1.0x on the padded kudo layout, so most partitions take the
+    // incompressible raw-record fallback: this is the mixed KUD0/KUDL stream.
+    runMultiSegmentShuffleTest(Some("lz4"), kudoCodec = Some("lz4"))
+  }
+
+  test("GPU kudo compression with host shuffle compression disabled") {
+    // The bypass builds its SerializerManager from a conf clone. Make sure it still behaves
+    // when the user has already turned host compression off globally.
+    runMultiSegmentShuffleTest(None, kudoCodec = Some("zstd"))
+  }
+
+  /**
+   * Shuffles a low-cardinality, repetitive dataset and returns total shuffle bytes written.
+   * The payload has to be compressible for this to measure anything: on high-entropy data
+   * every partition takes the incompressible raw-record fallback, and because enabling the
+   * codec also skips Spark's host codec, the result is then LARGER than the host-compressed
+   * baseline rather than smaller.
+   */
+  private def measureShuffleBytes(kudoCodec: Option[String]): (Long, Boolean) = {
+    createSessionWithConfig(maxBufferSize = "6m", compressionCodec = Some("lz4"),
+      batchSize = "1m", kudoCodec = kudoCodec)
+    val bytes = new java.util.concurrent.atomic.AtomicLong(0L)
+    spark.sparkContext.addSparkListener(new SparkListener {
+      override def onTaskEnd(e: org.apache.spark.scheduler.SparkListenerTaskEnd): Unit = {
+        Option(e.taskMetrics).foreach { m =>
+          bytes.addAndGet(m.shuffleWriteMetrics.bytesWritten)
+        }
+      }
+    })
+    val engaged =
+      new RapidsConf(spark.sparkContext.getConf).shuffleKudoCompressionRequested
+    val df = spark.range(0, 4000000, 1, 8).selectExpr(
+      "cast(id % 1000 as int) as key",
+      "concat('repeated_payload_', cast(id % 13 as string)) as str_col",
+      "cast(id % 7 as int) as v")
+    val result = df.groupBy("key", "str_col").agg(org.apache.spark.sql.functions.sum("v"))
+      .collect()
+    assert(result.nonEmpty)
+    Thread.sleep(2000)
+    (bytes.get(), engaged)
+  }
+
+  test("GPU kudo compression actually shrinks the bytes written") {
+    // The correctness tests above would pass just as happily if compression never engaged,
+    // so pin the thing that makes this feature worth having. Both arms leave Spark's host
+    // lz4 enabled; the kudo arm replaces it with device zstd over the whole serialized
+    // payload, which measured 0.66-0.71x on NDS/NDS-H.
+    val (plain, plainEngaged) = measureShuffleBytes(None)
+    val (compressed, compressedEngaged) = measureShuffleBytes(Some("zstd"))
+    assert(!plainEngaged, "device compression must be off in the baseline arm")
+    assert(compressedEngaged, "device compression did not engage: the config gate declined")
+    assert(plain > 0 && compressed > 0,
+      s"expected non-zero shuffle bytes, got plain=$plain compressed=$compressed")
+    val ratio = compressed.toDouble / plain.toDouble
+    assert(ratio < 0.95,
+      s"device compression did not shrink shuffle bytes: plain=$plain compressed=$compressed " +
+        f"ratio=$ratio%.4f")
   }
 
 }
