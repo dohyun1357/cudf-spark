@@ -46,33 +46,6 @@ object GpuPartitioning {
     useMultiThreadedShuffle
   }
 
-  /**
-   * Admits one device compression at a time.
-   *
-   * Compression is enqueued on the default stream, so concurrent `compress` calls are already
-   * serialized on the device and additional callers buy no GPU throughput. Each caller then
-   * blocks inside cudf's `BatchedCompressor.getOutputChunkSizes`, which reads the output chunk
-   * sizes back with a synchronous device-to-host copy, and that wait spins: measured
-   * cpu/wall = 0.998 across a 29.5ms compression on an L4.
-   *
-   * With `concurrentGpuTasks` set to 4 against 16 executor cores, letting four tasks call it at
-   * once therefore burns three cores to no effect, and those cores are taken from the same host
-   * that runs the shuffle writer pool -- the resource compression exists to relieve. Admitting
-   * one at a time leaves the others parked on this semaphore rather than spinning on the GPU,
-   * which returns those cores to the writer pool.
-   */
-  private val compressionAdmission = new java.util.concurrent.Semaphore(1)
-
-  private[rapids] def withCompressionPermit[T](body: => T): T = {
-    // Uninterruptible: a task cancelled mid-compression must still release the permit, and
-    // the device work is already enqueued by the time we are waiting on it.
-    compressionAdmission.acquireUninterruptibly()
-    try {
-      body
-    } finally {
-      compressionAdmission.release()
-    }
-  }
 }
 
 trait GpuPartitioning extends Partitioning {
@@ -375,9 +348,10 @@ trait GpuPartitioning extends Partitioning {
         dataDev.slice(offsets(i), offsets(i + 1) - offsets(i))
           .asInstanceOf[BaseDeviceMemoryBuffer]
       }
-      GpuPartitioning.withCompressionPermit {
-        compressor.compress(inputs, Cuda.DEFAULT_STREAM)
-      }
+      // No extra admission gate: the GPU semaphore already bounds how many tasks are on the
+      // device. A second gate only parks tasks that are still holding a GPU permit while
+      // doing no GPU work -- measured GPU semaphore hold +46-93% and wait +125-140%.
+      compressor.compress(inputs, Cuda.DEFAULT_STREAM)
     }
     withResource(compressed.toSeq) { _ =>
       val outputLengths = included.indices.map { k =>
