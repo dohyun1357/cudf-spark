@@ -154,6 +154,47 @@ object RapidsShuffleInternalManagerBase extends Logging {
     case other => other
   }
 
+  /**
+   * True when this executor produces GPU-compressed kudo shuffle payloads. The codec conf
+   * is startup-only, so this is constant for the lifetime of the executor and the write and
+   * read sides cannot disagree about it.
+   */
+  private lazy val kudoCompressionEnabled: Boolean =
+    new RapidsConf(SparkEnv.get.conf).shuffleKudoCompressionRequested
+
+  /**
+   * A SerializerManager identical to the executor's own except that shuffle compression is
+   * turned off. The encryption key is still supplied, so IO encryption continues to be
+   * applied; simply skipping `wrapStream` would silently drop it.
+   */
+  private lazy val noCompressSerializerManager: SerializerManager = {
+    val env = SparkEnv.get
+    val conf = env.conf.clone().set(config.SHUFFLE_COMPRESS, false)
+    new SerializerManager(env.serializer, conf, env.securityManager.getIOEncryptionKey())
+  }
+
+  /**
+   * Whether Spark's host-side shuffle compression should be skipped for this shuffle.
+   *
+   * The payload was already compressed on the device (see GpuPartitioning's KUDZ frames), so
+   * running the host codec over it again costs a full CPU compression pass for essentially no
+   * additional size win. The decision is made per shuffle rather than per record: records for
+   * one reduce partition are written as independently-wrapped codec streams that are then
+   * concatenated, and the reader applies a single `wrapStream` over the whole block, so a
+   * block mixing raw and host-compressed records would not be readable.
+   */
+  def skipHostCompression(dep: ShuffleDependency[_, _, _]): Boolean =
+    kudoCompressionEnabled && dep.isInstanceOf[GpuShuffleDependency[_, _, _]]
+
+  /**
+   * The SerializerManager to use for a shuffle, bypassing host compression when the payload
+   * is already GPU-compressed. Must be used identically on the write and read sides.
+   */
+  def serializerManagerFor(dep: ShuffleDependency[_, _, _],
+      default: SerializerManager): SerializerManager = {
+    if (skipHostCompression(dep)) noCompressSerializerManager else default
+  }
+
   // this is set by the executor on startup, when the MULTITHREADED
   // shuffle mode is utilized, as per these configs:
   //   spark.rapids.shuffle.multiThreaded.writer.threads
@@ -257,6 +298,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   extends RapidsShuffleWriter[K, V]
     with RapidsShuffleWriterShimHelper {
   private val dep: ShuffleDependency[K, V, V] = handle.dependency
+  private val writeSerializerManager = RapidsShuffleInternalManagerBase.serializerManagerFor(
+    dep, blockManager.serializerManager)
   private val shuffleId = dep.shuffleId
   private val partitioner = dep.partitioner
   private val numPartitions = partitioner.numPartitions
@@ -703,8 +746,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                 // The buffer is closed by the merger thread after writing to disk.
                 val buffer = new OpenByteArrayOutputStream()
 
-                // Serialize + compress + encryption to memory buffer
-                val compressedOutputStream = blockManager.serializerManager.wrapStream(
+                // Serialize + compress + encryption to memory buffer. When the payload was
+                // already compressed on the device this uses a SerializerManager with host
+                // shuffle compression disabled, so the bytes are compressed exactly once.
+                val compressedOutputStream = writeSerializerManager.wrapStream(
                   ShuffleBlockId(shuffleId, mapId, reducePartitionId), buffer)
 
                 val serializationStream = serializerInstance.serializeStream(
@@ -1135,7 +1180,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
   private def fetchContinuousBlocksInBatch: Boolean = {
     val conf = SparkEnv.get.conf
     val serializerRelocatable = dep.serializer.supportsRelocationOfSerializedObjects
-    val compressed = conf.get(config.SHUFFLE_COMPRESS)
+    // Stay consistent with the SerializerManager actually used for this shuffle: when the
+    // payload is GPU-compressed the host codec is bypassed, so the blocks are not compressed.
+    val compressed = conf.get(config.SHUFFLE_COMPRESS) &&
+      !RapidsShuffleInternalManagerBase.skipHostCompression(dep)
     val codecConcatenation = if (compressed) {
       CompressionCodec.supportsConcatenationOfSerializedStreams(CompressionCodec.createCodec(conf))
     } else {
@@ -1518,7 +1566,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       blockManager,
       SparkEnv.get,
       blocksByAddress,
-      serializerManager,
+      RapidsShuffleInternalManagerBase.serializerManagerFor(dep, serializerManager),
       readMetrics,
       fetchContinuousBlocksInBatch)
 

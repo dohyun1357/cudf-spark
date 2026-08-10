@@ -2486,6 +2486,26 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.rapids.shuffle.compression.
     .stringConf
     .createWithDefault(ShuffleKudoMode.GPU.toString)
 
+  val SHUFFLE_KUDO_COMPRESSION_CODEC =
+    conf("spark.rapids.shuffle.kudo.serializer.compression.codec")
+    .doc("Codec used to compress the kudo-serialized shuffle payload on the GPU before it " +
+      "is copied to the host. When enabled, Spark's own host-side shuffle compression is " +
+      "skipped for these shuffles so the payload is compressed exactly once. " +
+      "\"zstd\": batched nvcomp ZSTD on the device (recommended; measured 0.66-0.71x " +
+      "bytes on NDS/NDS-H SF3K). \"lz4\": batched nvcomp LZ4; measured near-1.0x on the " +
+      "padded kudo layout, so nearly every partition falls back to the uncompressed " +
+      "record -- not recommended for this format. Partitions that do not shrink are " +
+      "written uncompressed. \"none\": disable device-side shuffle payload compression " +
+      "and keep Spark's host-side shuffle compression. Only applies when the Kudo " +
+      "serializer is enabled with GPU read mode and the MULTITHREADED " +
+      "RapidsShuffleManager is in use. The built-in Spark sort shuffle stays " +
+      "uncompressed; UCX and CACHE_ONLY use their own GPU transport compression.")
+    .internal()
+    .startupOnly()
+    .stringConf
+    .checkValues(Set("none", "zstd", "lz4"))
+    .createWithDefault("none")
+
   val SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED =
     conf("spark.rapids.shuffle.kudo.serializer.measure.buffer.copy.enabled")
     .doc("Enable or disable measuring buffer copy time when using Kudo serializer for the shuffle.")
@@ -3944,6 +3964,20 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
 
   def shuffleKudoGpuSerializerReadEnabled: Boolean = shuffleKudoSerializerEnabled &&
     shuffleKudoReadMode == ShuffleKudoMode.GPU
+
+  lazy val shuffleKudoCompressionCodec: String = get(SHUFFLE_KUDO_COMPRESSION_CODEC)
+
+  /**
+   * Device-side compression of the kudo-serialized shuffle payload. Requires the kudo
+   * serializer with GPU read mode so the payload is decompressed on the device during
+   * shuffle read. GpuPartitioning limits it to the MULTITHREADED RapidsShuffleManager;
+   * the built-in Spark sort shuffle stays uncompressed, and UCX and CACHE_ONLY keep
+   * their transport-owned compression handling.
+   */
+  def shuffleKudoCompressionRequested: Boolean =
+    shuffleKudoCompressionCodec != "none" &&
+      shuffleKudoSerializerEnabled &&
+      shuffleKudoReadMode == ShuffleKudoMode.GPU
 
   lazy val shimsProviderOverride: Option[String] = get(SHIMS_PROVIDER_OVERRIDE)
 

@@ -59,8 +59,15 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
   override def usesMultiThreadedShuffle: Boolean =
     GpuShuffleEnv.useMultiThreadedShuffle(new RapidsConf(SQLConf.get))
 
+  override def usesKudoCompression: Boolean = {
+    val conf = new RapidsConf(SQLConf.get)
+    conf.shuffleKudoCompressionRequested &&
+      GpuPartitioning.supportsKudoCompression(
+        GpuShuffleEnv.useGPUShuffle(conf), GpuShuffleEnv.useMultiThreadedShuffle(conf))
+  }
+
   override def usesKudoGPUSlicing: Boolean =
-    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
+    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled || usesKudoCompression
 
   override def nullable: Boolean = false
 

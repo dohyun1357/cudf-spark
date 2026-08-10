@@ -18,7 +18,9 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
+import ai.rapids.cudf.{BaseDeviceMemoryBuffer, ContiguousTable, Cuda, DeviceMemoryBuffer,
+  HostMemoryBuffer, NvtxColor, NvtxRange, Table}
+import ai.rapids.cudf.nvcomp.{BatchedCompressor, BatchedLZ4Compressor, BatchedZstdCompressor}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
@@ -30,16 +32,75 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
+object GpuPartitioning {
+  /**
+   * KUDZ wraps records moved by the RapidsShuffleManager MULTITHREADED writer, the
+   * standard GPU deployment. The built-in Spark sort shuffle stays uncompressed, and
+   * UCX/CACHE_ONLY use the GPU shuffle transport and its native compression format.
+   */
+  private[rapids] def supportsKudoCompression(
+      useGpuShuffle: Boolean,
+      useMultiThreadedShuffle: Boolean): Boolean = {
+    require(!(useGpuShuffle && useMultiThreadedShuffle),
+      "GPU shuffle and MULTITHREADED shuffle cannot both be active")
+    useMultiThreadedShuffle
+  }
+
+  /**
+   * Admits one device compression at a time.
+   *
+   * Compression is enqueued on the default stream, so concurrent `compress` calls are already
+   * serialized on the device and additional callers buy no GPU throughput. Each caller then
+   * blocks inside cudf's `BatchedCompressor.getOutputChunkSizes`, which reads the output chunk
+   * sizes back with a synchronous device-to-host copy, and that wait spins: measured
+   * cpu/wall = 0.998 across a 29.5ms compression on an L4.
+   *
+   * With `concurrentGpuTasks` set to 4 against 16 executor cores, letting four tasks call it at
+   * once therefore burns three cores to no effect, and those cores are taken from the same host
+   * that runs the shuffle writer pool -- the resource compression exists to relieve. Admitting
+   * one at a time leaves the others parked on this semaphore rather than spinning on the GPU,
+   * which returns those cores to the writer pool.
+   */
+  private val compressionAdmission = new java.util.concurrent.Semaphore(1)
+
+  private[rapids] def withCompressionPermit[T](body: => T): T = {
+    // Uninterruptible: a task cancelled mid-compression must still release the permit, and
+    // the device work is already enqueued by the time we are waiting on it.
+    compressionAdmission.acquireUninterruptibly()
+    try {
+      body
+    } finally {
+      compressionAdmission.release()
+    }
+  }
+}
+
 trait GpuPartitioning extends Partitioning {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
-        _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
+        _useKudoGPUSlicing, _useMultiThreadedShuffle, _kudoCompressionCodec,
+        _kudoCompressionChunkSize) = {
     val rapidsConf = new RapidsConf(SQLConf.get)
+    val useGpuShuffle = GpuShuffleEnv.useGPUShuffle(rapidsConf)
+    val useMtShuffle = GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf)
+    // Device-side payload compression is wired into the RapidsShuffleManager
+    // MULTITHREADED writer: records are opaque bytes to its limiter/spill/merge
+    // pipeline, and the read side dispatches per record on the KUD0/KUDZ magic.
+    // The UCX/CACHE_ONLY GPU-transport paths manage compression on their own, and the
+    // built-in Spark sort shuffle stays uncompressed.
+    val kudoCompression = if (rapidsConf.shuffleKudoCompressionRequested &&
+        GpuPartitioning.supportsKudoCompression(useGpuShuffle, useMtShuffle)) {
+      rapidsConf.shuffleKudoCompressionCodec
+    } else {
+      "none"
+    }
     (rapidsConf.shuffleParitioningMaxCpuBatchSize,
       rapidsConf.shuffleCompressionMaxBatchMemory,
-      GpuShuffleEnv.useGPUShuffle(rapidsConf),
+      useGpuShuffle,
       rapidsConf.shuffleKudoGpuSerializerEnabled,
-      GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf))
+      useMtShuffle,
+      kudoCompression,
+      rapidsConf.shuffleCompressionZstdChunkSize)
   }
 
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
@@ -53,7 +114,19 @@ trait GpuPartitioning extends Partitioning {
 
   def usesGPUShuffle: Boolean = _useGPUShuffle
 
-  def usesKudoGPUSlicing: Boolean = _useKudoGPUSlicing
+  /**
+   * Compression implies GPU slicing. GpuShuffleExchangeExecBase forces the kudo write mode to
+   * GPU when compression is on, and that serializer only understands the pre-serialized
+   * SlicedSerializedColumnVector batches this path produces -- it silently discards anything
+   * else. This is derived at call time rather than folded into the config tuple above: the
+   * tuple's elements are not guaranteed to be observed together (GpuSinglePartitioning
+   * overrides these same accessors precisely because that state can change), and a stale
+   * `false` here against a live `true` from usesKudoCompression is exactly the mismatched
+   * combination that silently drops batches.
+   */
+  def usesKudoGPUSlicing: Boolean = _useKudoGPUSlicing || usesKudoCompression
+
+  def usesKudoCompression: Boolean = _kudoCompressionCodec != "none"
 
   def usesMultiThreadedShuffle: Boolean = _useMultiThreadedShuffle
 
@@ -206,73 +279,202 @@ trait GpuPartitioning extends Partitioning {
     }
   }
 
-  private def sliceAndSerializeOnGpu(numRows: Int, partitionIndexes: Array[Int],
-      partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
-    partitionColumns.foreach(_.getBase.getNullCount)
-    val (dataHost, offsetsHost) = withResource(partitionColumns) { _ =>
-      withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
-        withResource(gpuSplitAndSerialize(table,
-          partitionIndexes.tail: _*)) { dmbs =>
-          val data = dmbs(0)
-          val offsets = dmbs(1)
-          // This bound keeps the later Long->Int narrowings lossless:
-          // offsetsHost.getLong(..).toInt and dataHost.getLength.toInt
-          // (dataHost is sized to data.getLength).
-          require(data.getLength <= maxGpuSerializedSliceBytes,
-            s"GPU-serialized shuffle batch is ${data.getLength} bytes, exceeding the " +
-            s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
-            s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
-          closeOnExcept(Seq(HostMemoryBuffer.allocate(data.getLength),
-            HostMemoryBuffer.allocate(offsets.getLength))) { seq =>
-            val dataHost = seq(0)
-            val offsetsHost = seq(1)
-            NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
-              dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
-              offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
-              Cuda.DEFAULT_STREAM.sync()
+  /** (partitionId, startOffset, endOffset, numRows) within the staged host buffer. */
+  private type SerializedEntry = (Int, Long, Long, Int)
+
+  private def readSerializedOffsets(offsetsHost: HostMemoryBuffer,
+      numRegions: Int): Array[Long] = {
+    val numOffsets = numRegions + 1
+    require(offsetsHost.getLength % numOffsets == 0,
+      s"Invalid kudo offsets buffer length ${offsetsHost.getLength} for $numRegions regions")
+    val elemSize = offsetsHost.getLength / numOffsets
+    require(elemSize == java.lang.Long.BYTES,
+      s"Unsupported kudo offset width: $elemSize bytes")
+    Array.tabulate(numOffsets)(i => offsetsHost.getLong(i * elemSize))
+  }
+
+  private def serializedEntries(offsets: Array[Long],
+      rowsPerPartition: Array[Int]): Array[SerializedEntry] = {
+    rowsPerPartition.indices.collect {
+      case i if rowsPerPartition(i) > 0 =>
+        (i, offsets(i), offsets(i + 1), rowsPerPartition(i))
+    }.toArray
+  }
+
+  private def copySerializedPartitionsToHost(
+      dataDev: DeviceMemoryBuffer,
+      offsetsDev: DeviceMemoryBuffer,
+      rowsPerPartition: Array[Int]): (HostMemoryBuffer, Array[SerializedEntry]) = {
+    // This bound keeps the SlicedSerializedColumnVector Long-to-Int narrowing lossless.
+    require(dataDev.getLength <= maxGpuSerializedSliceBytes,
+      s"GPU-serialized shuffle batch is ${dataDev.getLength} bytes, exceeding the " +
+        s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
+        s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
+    val dataHost = HostMemoryBuffer.allocate(dataDev.getLength)
+    closeOnExcept(dataHost) { _ =>
+      withResource(HostMemoryBuffer.allocate(offsetsDev.getLength)) { offsetsHost =>
+        NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
+          dataHost.copyFromDeviceBufferAsync(dataDev, Cuda.DEFAULT_STREAM)
+          offsetsHost.copyFromDeviceBufferAsync(offsetsDev, Cuda.DEFAULT_STREAM)
+          Cuda.DEFAULT_STREAM.sync()
+        }
+        val offsets = readSerializedOffsets(offsetsHost, rowsPerPartition.length)
+        (dataHost, serializedEntries(offsets, rowsPerPartition))
+      }
+    }
+  }
+
+  /**
+   * Writes the KudoCompressedFrame header for one compressed record. All fields are
+   * big-endian to match the DataInput framing used on the read side.
+   */
+  private def writeCompressedFrameHeader(buf: HostMemoryBuffer, offset: Long, numRows: Int,
+      chunkSize: Int, uncompressedLen: Long, compressedLen: Int): Unit = {
+    buf.setInt(offset, Integer.reverseBytes(KudoCompressedFrame.magicFor(_kudoCompressionCodec)))
+    buf.setInt(offset + 4, Integer.reverseBytes(numRows))
+    buf.setInt(offset + 8, Integer.reverseBytes(chunkSize))
+    buf.setLong(offset + 12, java.lang.Long.reverseBytes(uncompressedLen))
+    buf.setInt(offset + 20, Integer.reverseBytes(compressedLen))
+  }
+
+  /**
+   * Compresses each non-empty serialized partition on the device, then stages the results
+   * into a single host buffer. A partition whose compressed form is not smaller than the
+   * raw record is copied through uncompressed and carries no KUDZ header, so one host
+   * buffer can hold a mix of KUD0 and KUDZ records; the read side dispatches per record.
+   */
+  private def compressSerializedPartitionsToHost(
+      dataDev: DeviceMemoryBuffer,
+      offsetsDev: DeviceMemoryBuffer,
+      rowsPerPartition: Array[Int]): (HostMemoryBuffer, Array[SerializedEntry]) = {
+    val frameBytes = KudoCompressedFrame.FRAME_HEADER_BYTES
+    require(_kudoCompressionChunkSize > 0 && _kudoCompressionChunkSize <= Int.MaxValue,
+      s"invalid kudo compression chunk size ${_kudoCompressionChunkSize}")
+    val chunkSize = _kudoCompressionChunkSize.toInt
+    val offsets = withResource(HostMemoryBuffer.allocate(offsetsDev.getLength)) { offsetsHost =>
+      offsetsHost.copyFromDeviceBuffer(offsetsDev)
+      readSerializedOffsets(offsetsHost, rowsPerPartition.length)
+    }
+    val included = rowsPerPartition.indices.filter(rowsPerPartition(_) > 0).toArray
+    if (included.isEmpty) {
+      return (null, Array.empty)
+    }
+
+    // Compress all non-empty regions in one call. The compressor closes the input slices,
+    // which only drops their extra references on the underlying serialized buffer.
+    val compressed = withResource(new NvtxRange("gpuKudoCompress", NvtxColor.ORANGE)) { _ =>
+      val inputs: Array[BaseDeviceMemoryBuffer] = included.map { i =>
+        dataDev.slice(offsets(i), offsets(i + 1) - offsets(i))
+          .asInstanceOf[BaseDeviceMemoryBuffer]
+      }
+      val compressor: BatchedCompressor = _kudoCompressionCodec match {
+        case "lz4" => new BatchedLZ4Compressor(chunkSize, maxCompressionBatchSize)
+        case _ => new BatchedZstdCompressor(chunkSize, maxCompressionBatchSize)
+      }
+      GpuPartitioning.withCompressionPermit {
+        compressor.compress(inputs, Cuda.DEFAULT_STREAM)
+      }
+    }
+    withResource(compressed.toSeq) { _ =>
+      val outputLengths = included.indices.map { k =>
+        val rawLength = offsets(included(k) + 1) - offsets(included(k))
+        val compressedLength = compressed(k).getLength
+        if (compressedLength + frameBytes < rawLength) {
+          frameBytes + compressedLength
+        } else {
+          rawLength
+        }
+      }.toArray
+      val totalLength = outputLengths.foldLeft(0L) { (total, length) =>
+        Math.addExact(total, length)
+      }
+      require(totalLength <= Int.MaxValue,
+        s"Compressed shuffle batch is too large: $totalLength bytes")
+      val hostBuffer = withRetryNoSplit[HostMemoryBuffer] {
+        HostMemoryBuffer.allocate(totalLength)
+      }
+      closeOnExcept(hostBuffer) { _ =>
+        withResource(new NvtxRange("gpuKudoCompressD2H", NvtxColor.PURPLE)) { _ =>
+          var outputOffset = 0L
+          val entries = included.indices.map { k =>
+            val partitionId = included(k)
+            val rawLength = offsets(partitionId + 1) - offsets(partitionId)
+            val compressedLength = compressed(k).getLength
+            val start = outputOffset
+            if (compressedLength + frameBytes < rawLength) {
+              writeCompressedFrameHeader(hostBuffer, outputOffset,
+                rowsPerPartition(partitionId), chunkSize, rawLength, compressedLength.toInt)
+              hostBuffer.copyFromMemoryBufferAsync(outputOffset + frameBytes, compressed(k),
+                0, compressedLength, Cuda.DEFAULT_STREAM)
+            } else {
+              hostBuffer.copyFromMemoryBufferAsync(outputOffset, dataDev,
+                offsets(partitionId), rawLength, Cuda.DEFAULT_STREAM)
             }
-            (dataHost, offsetsHost)
+            outputOffset += outputLengths(k)
+            (partitionId, start, outputOffset, rowsPerPartition(partitionId))
+          }.toArray
+          Cuda.DEFAULT_STREAM.sync()
+          (hostBuffer, entries)
+        }
+      }
+    }
+  }
+
+  private def sliceSerializedHostBuffer(hostBuffer: HostMemoryBuffer,
+      entries: Array[SerializedEntry]): Array[(ColumnarBatch, Int)] = {
+    if (hostBuffer == null) {
+      Array.empty
+    } else {
+      NvtxRegistry.GPU_KUDO_SLICE_BUFFERS {
+        withResource(hostBuffer) { _ =>
+          entries.map { case (partitionId, start, end, numRows) =>
+            val batch = new ColumnarBatch(Array(
+              new SlicedSerializedColumnVector(hostBuffer, start.toInt, end.toInt)))
+            batch.setNumRows(numRows)
+            (batch, partitionId)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Serializes each non-empty partition to Kudo on the GPU. When `compressBatch` is set the
+   * same serialized regions are compressed on the device before their single copy to host;
+   * all setup and slicing is shared with the raw KUD0 path.
+   */
+  private def sliceAndSerializeOnGpu(numRows: Int, partitionIndexes: Array[Int],
+      partitionColumns: Array[GpuColumnVector],
+      compressBatch: Boolean): Array[(ColumnarBatch, Int)] = {
+    partitionColumns.foreach(_.getBase.getNullCount)
+    val numRegions = partitionIndexes.length
+    val rowsPerPartition = Array.tabulate(numRegions) { i =>
+      if (i + 1 < numRegions) {
+        partitionIndexes(i + 1) - partitionIndexes(i)
+      } else {
+        numRows - partitionIndexes(i)
+      }
+    }
+    val (hostBuffer, entries) = withResource(partitionColumns) { _ =>
+      withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
+        withResource(gpuSplitAndSerialize(table, partitionIndexes.tail: _*)) { buffers =>
+          if (compressBatch) {
+            compressSerializedPartitionsToHost(buffers(0), buffers(1), rowsPerPartition)
+          } else {
+            copySerializedPartitionsToHost(buffers(0), buffers(1), rowsPerPartition)
           }
         }
       }
     }
     GpuSemaphore.releaseIfNecessary(TaskContext.get())
-
-    NvtxRegistry.GPU_KUDO_SLICE_BUFFERS {
-      withResource(Seq(dataHost, offsetsHost)) { _ =>
-        val numSlices = numPartitions + 1
-        val elemSize = offsetsHost.getLength / numSlices
-
-        val res = new Array[ColumnarBatch](numPartitions)
-        var start = 0
-        var prevIndex: Int = 0
-        for (i <- 1 until numPartitions) {
-          val idx = offsetsHost.getLong((i) * elemSize).toInt
-          val partNumRows = partitionIndexes(i) - prevIndex
-          if (partNumRows > 0) {
-            res(i - 1) = new ColumnarBatch(Array(
-              new SlicedSerializedColumnVector(dataHost, start, idx)))
-            res(i - 1).setNumRows(partNumRows)
-          }
-          prevIndex = partitionIndexes(i)
-          start = idx
-        }
-        val partNumRows = numRows - prevIndex
-        if (partNumRows > 0) {
-          res(numPartitions - 1) = new ColumnarBatch(Array(
-            new SlicedSerializedColumnVector(dataHost, start, dataHost.getLength.toInt)))
-          res(numPartitions - 1).setNumRows(partNumRows)
-        }
-
-        res.zipWithIndex.filter(_._1 != null)
-      }
-    }
+    sliceSerializedHostBuffer(hostBuffer, entries)
   }
 
   def sliceInternalGpuOrCpuAndClose(numRows: Int, partitionIndexes: Array[Int],
       partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
     if (usesKudoGPUSlicing) {
-      sliceAndSerializeOnGpu(numRows, partitionIndexes, partitionColumns)
+      sliceAndSerializeOnGpu(numRows, partitionIndexes, partitionColumns,
+        compressBatch = usesKudoCompression)
     } else {
       val sliceOnGpu = usesGPUShuffle
       val nvtxId = if (sliceOnGpu) {
