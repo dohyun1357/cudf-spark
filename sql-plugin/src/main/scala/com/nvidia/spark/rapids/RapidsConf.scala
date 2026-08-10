@@ -3973,11 +3973,18 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * shuffle read. GpuPartitioning limits it to the MULTITHREADED RapidsShuffleManager;
    * the built-in Spark sort shuffle stays uncompressed, and UCX and CACHE_ONLY keep
    * their transport-owned compression handling.
+   *
+   * Both threaded pools must be active. Setting either thread count to 0 is supported and
+   * falls that side back to Spark's built-in writer or reader, which does not know that the
+   * host codec is bypassed for these shuffles -- an asymmetric setting would leave one side
+   * host-compressing while the other does not, producing unreadable blocks.
    */
   def shuffleKudoCompressionRequested: Boolean =
     shuffleKudoCompressionCodec != "none" &&
       shuffleKudoSerializerEnabled &&
-      shuffleKudoReadMode == ShuffleKudoMode.GPU
+      shuffleKudoReadMode == ShuffleKudoMode.GPU &&
+      shuffleMultiThreadedWriterThreads > 0 &&
+      shuffleMultiThreadedReaderThreads > 0
 
   lazy val shimsProviderOverride: Option[String] = get(SHIMS_PROVIDER_OVERRIDE)
 

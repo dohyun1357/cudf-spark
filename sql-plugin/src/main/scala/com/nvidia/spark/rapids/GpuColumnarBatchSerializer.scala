@@ -850,10 +850,15 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
           // records (magic "KUDZ"/"KUDL"), so peek the magic to decide how to parse.
           // The plain path must un-consume these 4 bytes, hence the mark/reset.
           dIn.mark(4)
-          val magic = try {
-            Some(dIn.readInt())
-          } catch {
-            case _: java.io.EOFException => None
+          // Only a zero-byte read is a clean end of stream. Reading the remaining three
+          // bytes with readUnsignedByte lets a record truncated mid-magic surface as an
+          // EOFException instead of being silently reported as normal exhaustion.
+          val first = dIn.read()
+          val magic = if (first < 0) {
+            None
+          } else {
+            Some((first << 24) | (dIn.readUnsignedByte() << 16) |
+              (dIn.readUnsignedByte() << 8) | dIn.readUnsignedByte())
           }
           magic.map(m => (m, KudoCompressedFrame.codecFor(m))) match {
             case None =>

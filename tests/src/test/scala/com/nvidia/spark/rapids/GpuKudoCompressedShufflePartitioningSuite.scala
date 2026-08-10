@@ -281,6 +281,53 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
     }
   }
 
+  test("disabling either threaded shuffle pool disables device compression") {
+    // Either thread count may be set to 0, which falls that side back to Spark's built-in
+    // writer or reader. Those do not know the host codec is bypassed for these shuffles, so
+    // an asymmetric setting would leave one side host-compressing and the other not,
+    // producing blocks the peer cannot read. Compression must decline entirely instead.
+    Seq(RapidsConf.SHUFFLE_MULTITHREADED_WRITER_THREADS.key,
+        RapidsConf.SHUFFLE_MULTITHREADED_READER_THREADS.key).foreach { key =>
+      TrampolineUtil.cleanupAnyExistingSession()
+      val conf = createConf().set(key, "0")
+      TestUtils.withGpuSparkSession(conf) { _ =>
+        GpuShuffleEnv.init(new RapidsConf(conf))
+        val gpuPartitioning = GpuHashPartitioning(
+          Seq(GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")), 4)
+        assert(!gpuPartitioning.usesKudoCompression,
+          s"$key=0 must disable device compression, otherwise the two sides disagree " +
+            "about whether the host codec was applied")
+      }
+    }
+  }
+
+  test("a record truncated mid-magic is not reported as a clean end of stream") {
+    // A block ending after 1-3 bytes of the next record's 4-byte magic must raise rather
+    // than look like normal exhaustion, which would silently drop the truncated record.
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = createConf()
+    TestUtils.withGpuSparkSession(conf) { spark =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val serializer = createSerializer()
+      val (bytes, _) = shuffleRoundTrip(spark, serializer, 50000)
+      // Two bytes of a KUDZ magic: a genuinely partial record header.
+      val truncated = bytes ++ Array[Byte](0x4B.toByte, 0x55.toByte)
+      val stream = serializer.newInstance().deserializeStream(
+        new ByteArrayInputStream(truncated))
+      val produced = mutable.ArrayBuffer[ColumnarBatch]()
+      try {
+        intercept[java.io.EOFException] {
+          val it = stream.asKeyValueIterator
+          while (it.hasNext) {
+            produced.append(it.next()._2.asInstanceOf[ColumnarBatch])
+          }
+        }
+      } finally {
+        produced.foreach(_.close())
+      }
+    }
+  }
+
   private val partitionCounts = Table("numPartitions", 1, 2, 4, 20)
 
   test("GPU-compressed kudo shuffle round trip preserves data") {

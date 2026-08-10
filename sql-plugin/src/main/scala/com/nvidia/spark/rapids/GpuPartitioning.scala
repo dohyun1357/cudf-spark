@@ -363,13 +363,17 @@ trait GpuPartitioning extends Partitioning {
     // Compress all non-empty regions in one call. The compressor closes the input slices,
     // which only drops their extra references on the underlying serialized buffer.
     val compressed = withResource(new NvtxRange("gpuKudoCompress", NvtxColor.ORANGE)) { _ =>
-      val inputs: Array[BaseDeviceMemoryBuffer] = included.map { i =>
-        dataDev.slice(offsets(i), offsets(i + 1) - offsets(i))
-          .asInstanceOf[BaseDeviceMemoryBuffer]
-      }
+      // Build the compressor BEFORE taking slices. Its constructor validates the chunk size
+      // against cudf's 16 MiB maximum and throws, and the slices are only released by
+      // compress() taking ownership -- acquiring them first would leak a reference on the
+      // whole serialized buffer for every partition on that path.
       val compressor: BatchedCompressor = _kudoCompressionCodec match {
         case "lz4" => new BatchedLZ4Compressor(chunkSize, maxCompressionBatchSize)
         case _ => new BatchedZstdCompressor(chunkSize, maxCompressionBatchSize)
+      }
+      val inputs: Array[BaseDeviceMemoryBuffer] = included.map { i =>
+        dataDev.slice(offsets(i), offsets(i + 1) - offsets(i))
+          .asInstanceOf[BaseDeviceMemoryBuffer]
       }
       GpuPartitioning.withCompressionPermit {
         compressor.compress(inputs, Cuda.DEFAULT_STREAM)
