@@ -73,6 +73,18 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
    */
   override def usesKudoCompression: Boolean = false
 
+  /**
+   * Also report the codec as unavailable, not merely unused.
+   *
+   * GpuShuffleExchangeExecBase evaluates the map-input prior only when this is true, and
+   * forces the kudo write mode to GPU when the prior engages. Inheriting `true` here while
+   * usesKudoCompression is false lets the exchange install the GPU serializer for an exchange
+   * this partitioner then slices on the CPU -- and that serializer discards CPU-sliced
+   * batches silently, so the reducer waits forever for blocks that were never written. That
+   * hung NDS-H on Spark-GH at a single-partition stage.
+   */
+  override def compressionCodecAvailable: Boolean = false
+
   override def usesKudoGPUSlicing: Boolean =
     new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
 

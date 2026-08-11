@@ -350,6 +350,13 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
       GpuSinglePartitioning.setKudoCompressionScanForced(true)
       assert(!GpuSinglePartitioning.usesKudoCompression,
         "even when the flag is set, the singleton must not compress")
+      // Also unavailable, not merely unused: the exchange evaluates the map-input prior only
+      // when this is true, and forces the GPU write mode when the prior engages. Reporting
+      // true here while refusing to slice on the GPU makes the exchange install the GPU
+      // serializer for CPU-sliced batches, which it discards silently -- the reducer then
+      // waits forever for blocks that were never written.
+      assert(!GpuSinglePartitioning.compressionCodecAvailable,
+        "the singleton must report the codec unavailable so the exchange keeps CPU write mode")
     }
   }
 
