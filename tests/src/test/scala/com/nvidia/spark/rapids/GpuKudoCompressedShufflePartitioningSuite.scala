@@ -335,6 +335,24 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
     }
   }
 
+  test("the single-partition singleton never reports compression") {
+    // GpuSinglePartitioning is a case object shared by every exchange in the JVM, so it
+    // cannot carry the per-exchange decision. If it ever reports compression, the exchange
+    // that declined keeps its CPU serializer while this partitioner emits GPU-serialized
+    // batches, and the serializer fails with a MatchError on SlicedSerializedColumnVector.
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = createConf()
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      assert(!GpuSinglePartitioning.usesKudoCompression,
+        "GpuSinglePartitioning must never compress: it is a singleton and cannot hold the " +
+          "per-exchange decision")
+      GpuSinglePartitioning.setKudoCompressionScanForced(true)
+      assert(!GpuSinglePartitioning.usesKudoCompression,
+        "even when the flag is set, the singleton must not compress")
+    }
+  }
+
   private val partitionCounts = Table("numPartitions", 1, 2, 4, 20)
 
   test("GPU-compressed kudo shuffle round trip preserves data") {

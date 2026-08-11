@@ -59,15 +59,22 @@ case object GpuSinglePartitioning extends GpuExpression with ShimExpression
   override def usesMultiThreadedShuffle: Boolean =
     GpuShuffleEnv.useMultiThreadedShuffle(new RapidsConf(SQLConf.get))
 
-  override def usesKudoCompression: Boolean = {
-    val conf = new RapidsConf(SQLConf.get)
-    conf.shuffleKudoCompressionRequested &&
-      GpuPartitioning.supportsKudoCompression(
-        GpuShuffleEnv.useGPUShuffle(conf), GpuShuffleEnv.useMultiThreadedShuffle(conf))
-  }
+  /**
+   * Never compress from the single-partition path.
+   *
+   * Compression is decided per exchange by the map-input prior and recorded on the BOUND
+   * partitioner, but this is a `case object` -- one instance shared by every exchange in the
+   * JVM -- so it cannot carry per-exchange state: two exchanges with different decisions
+   * would race on it. Reading the config directly instead is worse still, because it ignores
+   * the prior entirely: the exchange would keep its CPU serializer while this partitioner
+   * emitted GPU-serialized batches, which that serializer rejects with a MatchError.
+   *
+   * Single-partition output is also the case where compression has least to offer.
+   */
+  override def usesKudoCompression: Boolean = false
 
   override def usesKudoGPUSlicing: Boolean =
-    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled || usesKudoCompression
+    new RapidsConf(SQLConf.get).shuffleKudoGpuSerializerEnabled
 
   override def nullable: Boolean = false
 
