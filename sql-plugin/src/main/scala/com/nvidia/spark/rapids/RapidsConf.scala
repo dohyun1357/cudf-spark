@@ -2506,6 +2506,33 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.rapids.shuffle.compression.
     .checkValues(Set("none", "zstd", "lz4"))
     .createWithDefault("none")
 
+  val SHUFFLE_KUDO_COMPRESSION_MAP_INPUT_BYTES_PER_SLOT =
+    conf("spark.rapids.shuffle.kudo.serializer.compression.mapInputBytesPerSlot")
+    .doc("Per-task-slot map-side input size above which an exchange compresses its shuffle " +
+      "payload on the GPU. The effective threshold is this value times the cluster's task " +
+      "slot count (SparkContext.defaultParallelism). Compression trades GPU occupancy for " +
+      "shuffle IO, which only pays once the shuffle saturates cluster IO, and how much " +
+      "shuffle that takes scales with the cluster -- so the threshold is expressed per slot " +
+      "rather than as an absolute size. The default reproduces the 80GB that was validated " +
+      "on a 10x16-slot cluster.")
+    .internal()
+    .startupOnly()
+    .bytesConf(ByteUnit.BYTE)
+    .createWithDefault(512L * 1024 * 1024)
+
+  val SHUFFLE_KUDO_COMPRESSION_MAP_INPUT_BYTES =
+    conf("spark.rapids.shuffle.kudo.serializer.compression.mapInputBytes")
+    .doc("Absolute map-side input threshold in bytes, overriding the per-slot derivation. " +
+      "-1 (the default) derives the threshold from compression.mapInputBytesPerSlot and the " +
+      "cluster's slot count. 0 compresses every eligible exchange, which is how to measure " +
+      "the ungated cost. Note that plans whose leaves are neither file scans nor completed " +
+      "query stages estimate as 0 input and are therefore declined by any positive " +
+      "threshold.")
+    .internal()
+    .startupOnly()
+    .bytesConf(ByteUnit.BYTE)
+    .createWithDefault(-1L)
+
   val SHUFFLE_KUDO_SERIALIZER_MEASURE_BUFFER_COPY_ENABLED =
     conf("spark.rapids.shuffle.kudo.serializer.measure.buffer.copy.enabled")
     .doc("Enable or disable measuring buffer copy time when using Kudo serializer for the shuffle.")
@@ -3966,6 +3993,12 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     shuffleKudoReadMode == ShuffleKudoMode.GPU
 
   lazy val shuffleKudoCompressionCodec: String = get(SHUFFLE_KUDO_COMPRESSION_CODEC)
+
+  lazy val shuffleKudoCompressionMapInputBytesPerSlot: Long =
+    get(SHUFFLE_KUDO_COMPRESSION_MAP_INPUT_BYTES_PER_SLOT)
+
+  lazy val shuffleKudoCompressionMapInputBytes: Long =
+    get(SHUFFLE_KUDO_COMPRESSION_MAP_INPUT_BYTES)
 
   /**
    * Device-side compression of the kudo-serialized shuffle payload. Requires the kudo

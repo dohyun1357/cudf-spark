@@ -88,8 +88,21 @@ trait GpuPartitioning extends Partitioning {
   def usesGPUShuffle: Boolean = _useGPUShuffle
 
   /**
+   * Per-exchange decision from the map-input prior, set by GpuShuffleExchangeExecBase on the
+   * BOUND partitioner. getPartitioner rebinds references into a new object, so setting this
+   * on the input partitioning would be lost.
+   *
+   * Defaults to false: an exchange that never had the prior evaluated does not compress.
+   */
+  private var _kudoCompressionScanForced: Boolean = false
+
+  def setKudoCompressionScanForced(forced: Boolean): Unit = {
+    _kudoCompressionScanForced = forced
+  }
+
+  /**
    * Compression implies GPU slicing. GpuShuffleExchangeExecBase forces the kudo write mode to
-   * GPU when compression is on, and that serializer only understands the pre-serialized
+   * GPU for exchanges that compress, and that serializer only understands the pre-serialized
    * SlicedSerializedColumnVector batches this path produces -- it silently discards anything
    * else. This is derived at call time rather than folded into the config tuple above: the
    * tuple's elements are not guaranteed to be observed together (GpuSinglePartitioning
@@ -99,7 +112,19 @@ trait GpuPartitioning extends Partitioning {
    */
   def usesKudoGPUSlicing: Boolean = _useKudoGPUSlicing || usesKudoCompression
 
-  def usesKudoCompression: Boolean = _kudoCompressionCodec != "none"
+  /**
+   * The codec config only makes compression *available*; the map-input prior decides whether
+   * this particular exchange uses it.
+   */
+  def usesKudoCompression: Boolean =
+    _kudoCompressionCodec != "none" && _kudoCompressionScanForced
+
+  /**
+   * Whether the codec is configured and the shuffle manager supports it, independent of the
+   * per-exchange map-input decision. The exchange uses this to decide whether evaluating the
+   * prior is worth doing at all.
+   */
+  def compressionCodecAvailable: Boolean = _kudoCompressionCodec != "none"
 
   def usesMultiThreadedShuffle: Boolean = _useMultiThreadedShuffle
 

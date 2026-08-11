@@ -129,6 +129,10 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
     // reader, is what proves those two sides agree.
     kudoCodec.foreach { c =>
       conf.set("spark.rapids.shuffle.kudo.serializer.compression.codec", c)
+      // The map-input prior decides per exchange whether to compress, and local test data is
+      // far below any sane threshold. Pin the absolute override to 0 (compress everything) so
+      // these tests exercise the compression path rather than silently declining it.
+      conf.set("spark.rapids.shuffle.kudo.serializer.compression.mapInputBytes", "0")
     }
 
     spark = SparkSession.builder().config(conf).getOrCreate()

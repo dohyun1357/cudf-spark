@@ -150,6 +150,10 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
       .set(RapidsConf.SHUFFLE_MANAGER_MODE.key, "MULTITHREADED")
       .set(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, "true")
       .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_CODEC.key, codec)
+      // Local test data is far below any sane map-input threshold, so pin the absolute
+      // override to 0 (compress everything); otherwise the prior declines and these tests
+      // would assert nothing.
+      .set(RapidsConf.SHUFFLE_KUDO_COMPRESSION_MAP_INPUT_BYTES.key, "0")
       // Deliberately left at CPU: enabling the codec must be sufficient on its own. The
       // partitioner derives GPU slicing from the codec so this combination cannot reach
       // the GPU serializer with CPU-sliced batches, which it would silently discard.
@@ -189,7 +193,8 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
       Map.empty,
       None,
       Seq.empty,
-      enableOpTimeTrackingRdd = false)
+      enableOpTimeTrackingRdd = false,
+      kudoCompressionScanForced = true)
   }
 
   private def collectBatches(
@@ -270,6 +275,7 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
       val rc = new RapidsConf(org.apache.spark.sql.internal.SQLConf.get)
       val gpuPartitioning = GpuHashPartitioning(
         Seq(GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")), 4)
+      gpuPartitioning.setKudoCompressionScanForced(true)
       val diag = s"codec=${rc.shuffleKudoCompressionCodec} " +
         s"requested=${rc.shuffleKudoCompressionRequested} " +
         s"writeMode=${rc.shuffleKudoWriteMode} readMode=${rc.shuffleKudoReadMode} " +
@@ -294,6 +300,7 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
         GpuShuffleEnv.init(new RapidsConf(conf))
         val gpuPartitioning = GpuHashPartitioning(
           Seq(GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")), 4)
+        gpuPartitioning.setKudoCompressionScanForced(true)
         assert(!gpuPartitioning.usesKudoCompression,
           s"$key=0 must disable device compression, otherwise the two sides disagree " +
             "about whether the host codec was applied")
@@ -441,6 +448,7 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
       val numRows = 50000
       val gpuPartitioning = GpuHashPartitioning(
         Seq(GpuBoundReference(0, IntegerType, nullable = true)(ExprId(0), "key")), 4)
+      gpuPartitioning.setKudoCompressionScanForced(true)
       // Build the input before arming the injection so the forced OOM lands in the
       // partition/serialize/compress work, then run the same retry composition as the
       // shuffle write path in GpuShuffleExchangeExecBase.

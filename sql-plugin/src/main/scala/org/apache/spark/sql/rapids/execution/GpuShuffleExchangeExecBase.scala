@@ -34,12 +34,12 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.{ExecSubqueryExpression, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuShuffleDependency
+import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuShuffleDependency}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.createAdditionalExchangeMetrics
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 import org.apache.spark.sql.types.DataType
@@ -176,12 +176,75 @@ abstract class GpuShuffleExchangeExecBase(
     child: SparkPlan) extends Exchange with ShimUnaryExecNode with GpuExec {
   import GpuMetric._
 
-  private lazy val usesKudoCompression = gpuOutputPartitioning.usesKudoCompression
+  /**
+   * Map-input prior. Compression trades GPU occupancy for shuffle IO, which only pays once
+   * the shuffle saturates cluster IO -- so engage it only for exchanges whose estimated
+   * map-side input is large, a large input being the best plan-time predictor of a large
+   * shuffle. Summed over the child's leaves on the driver:
+   *
+   *  - scan-fed legs: post-partition-pruning parquet file bytes, scaled by the projected
+   *    column fraction, since the scan reads only the projected columns and the raw file
+   *    size would over-count wide tables. Scans with dynamic partition pruning are skipped:
+   *    their post-DPP size is known only at runtime and the pre-DPP listing over-estimates.
+   *  - shuffle-fed legs: the exact materialized upstream size from AQE runtime stats, not
+   *    the optimizer's logical estimate, which can report cardinality garbage.
+   *
+   * A large-input / small-shuffle leg costs almost nothing, because the compression cost
+   * tracks shuffle-WRITE bytes rather than input bytes.
+   */
+  private lazy val kudoCompressionScanForced: Boolean = {
+    val codecEnabled = new RapidsConf(child.conf).shuffleKudoCompressionRequested &&
+      gpuOutputPartitioning.compressionCodecAvailable
+    if (!codecEnabled) {
+      false
+    } else {
+      val rc = new RapidsConf(child.conf)
+      // The threshold is per task slot, not absolute: how much shuffle it takes to saturate
+      // cluster IO scales with the cluster, so an absolute byte count silently encodes the
+      // capacity of whichever cluster it was tuned on.
+      val absolute = rc.shuffleKudoCompressionMapInputBytes
+      val threshold = if (absolute >= 0) {
+        absolute
+      } else {
+        val slots = math.max(sparkContext.defaultParallelism, 1)
+        rc.shuffleKudoCompressionMapInputBytesPerSlot * slots
+      }
+      // Reject absurd stats such as a stale Long.MaxValue "no stats" sentinel; real
+      // materialized sizes are far below this (~1PB).
+      val saneStatsCap = BigInt(1L << 50)
+      val estimatedInputBytes = try {
+        child.collectLeaves().map {
+          case scan: GpuFileSourceScanExec
+              if !scan.partitionFilters.exists(ExecSubqueryExpression.hasSubquery) =>
+            val fileBytes = scan.selectedPartitions.map(_.files.map(_.getLen).sum).sum
+            val fullSize = math.max(scan.relation.dataSchema.defaultSize, 1)
+            val projFraction =
+              math.min(scan.requiredSchema.defaultSize.toDouble / fullSize, 1.0)
+            (fileBytes.toDouble * projFraction).toLong
+          case qs: QueryStageExec =>
+            val sz = qs.getRuntimeStatistics.sizeInBytes
+            if (sz < saneStatsCap) sz.toLong else 0L
+          case _ => 0L
+        }.sum
+      } catch {
+        case scala.util.control.NonFatal(_) => 0L
+      }
+      val forced = estimatedInputBytes >= threshold
+      logDebug(s"kudo compression ${if (forced) "engaged" else "declined"} for exchange: " +
+        s"estimated map-side input ${estimatedInputBytes / (1L << 30)}GB vs threshold " +
+        s"${threshold / (1L << 30)}GB")
+      forced
+    }
+  }
+
+  private lazy val usesKudoCompression = kudoCompressionScanForced
   private lazy val kudoMode = {
     val configured = RapidsConf.ShuffleKudoMode.withName(
       RapidsConf.SHUFFLE_KUDO_WRITE_MODE.get(child.conf))
     // GPU-compressed shuffle payloads arrive at the serializer as pre-serialized bytes
-    // (SlicedSerializedColumnVector), which the GPU-mode serializer writes verbatim.
+    // (SlicedSerializedColumnVector), which the GPU-mode serializer writes verbatim. An
+    // exchange the prior declined keeps the configured write mode, so it never reaches that
+    // serializer with CPU-sliced batches -- which it would silently discard.
     if (usesKudoCompression) {
       RapidsConf.ShuffleKudoMode.GPU
     } else {
@@ -285,7 +348,8 @@ abstract class GpuShuffleExchangeExecBase(
       additionalMetrics,
       opTimeNewShuffleWrite,
       descendantOpTimeMetrics,
-      enableOpTimeTrackingRdd)
+      enableOpTimeTrackingRdd,
+      kudoCompressionScanForced)
   }
 
   /**
@@ -415,7 +479,8 @@ object GpuShuffleExchangeExecBase {
       additionalMetrics: Map[String, GpuMetric],
       opTimeNewShuffleWrite: Option[GpuMetric] = None,
       descendantOpTimeMetrics: Seq[GpuMetric] = Seq.empty,
-      enableOpTimeTrackingRdd: Boolean = true)
+      enableOpTimeTrackingRdd: Boolean = true,
+      kudoCompressionScanForced: Boolean = false)
   : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val isRoundRobin = newPartitioning match {
       case _: GpuRoundRobinPartitioning => true
@@ -448,7 +513,11 @@ object GpuShuffleExchangeExecBase {
     // Inject debugging subMetrics, such as D2HTime before SliceOnCpu
     // The injected metrics will be serialized as the members of GpuPartitioning
     partitioner match {
-      case pt: GpuPartitioning => pt.setupDebugMetrics(metrics)
+      case pt: GpuPartitioning =>
+        pt.setupDebugMetrics(metrics)
+        // Must be set on the BOUND partitioner: getPartitioner rebinds references into a new
+        // object, so setting it on the input partitioning would be lost.
+        pt.setKudoCompressionScanForced(kudoCompressionScanForced)
       case _ =>
     }
     val partitionTime: GpuMetric = metrics(METRIC_SHUFFLE_PARTITION_TIME)
