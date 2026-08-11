@@ -79,7 +79,8 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
       maxBufferSize: String,
       compressionCodec: Option[String] = null,
       batchSize: String = "5m",
-      kudoCodec: Option[String] = None): Unit = {
+      kudoCodec: Option[String] = None,
+      kudoMapInputBytes: String = "0"): Unit = {
     if (spark != null) {
       spark.stop()
     }
@@ -132,7 +133,8 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
       // The map-input prior decides per exchange whether to compress, and local test data is
       // far below any sane threshold. Pin the absolute override to 0 (compress everything) so
       // these tests exercise the compression path rather than silently declining it.
-      conf.set("spark.rapids.shuffle.kudo.serializer.compression.mapInputBytes", "0")
+      conf.set("spark.rapids.shuffle.kudo.serializer.compression.mapInputBytes",
+        kudoMapInputBytes)
     }
 
     spark = SparkSession.builder().config(conf).getOrCreate()
@@ -381,9 +383,10 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
    * codec also skips Spark's host codec, the result is then LARGER than the host-compressed
    * baseline rather than smaller.
    */
-  private def measureShuffleBytes(kudoCodec: Option[String]): (Long, Boolean) = {
+  private def measureShuffleBytes(kudoCodec: Option[String],
+      kudoMapInputBytes: String = "0"): (Long, Boolean) = {
     createSessionWithConfig(maxBufferSize = "6m", compressionCodec = Some("lz4"),
-      batchSize = "1m", kudoCodec = kudoCodec)
+      batchSize = "1m", kudoCodec = kudoCodec, kudoMapInputBytes = kudoMapInputBytes)
     val bytes = new java.util.concurrent.atomic.AtomicLong(0L)
     spark.sparkContext.addSparkListener(new SparkListener {
       override def onTaskEnd(e: org.apache.spark.scheduler.SparkListenerTaskEnd): Unit = {
@@ -403,6 +406,23 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
     assert(result.nonEmpty)
     Thread.sleep(2000)
     (bytes.get(), engaged)
+  }
+
+  test("an exchange the map-input prior declines keeps Spark's host compression") {
+    // The compression decision is per exchange, but the shuffle manager's host-codec bypass
+    // used to be derived from configuration alone. A declined exchange therefore wrote raw
+    // payloads while the writer still skipped host lz4, sending UNCOMPRESSED bytes to disk
+    // where the baseline had lz4-compressed ones. On Spark-GH that tripled two NDS-H stages
+    // (155->450 GB and 146->417 GB) and masked ~1TB of real savings elsewhere.
+    val (plain, _) = measureShuffleBytes(None)
+    // Codec configured, but a threshold no test plan can reach, so every exchange declines.
+    val (declined, _) = measureShuffleBytes(Some("zstd"), kudoMapInputBytes = "1t")
+    assert(plain > 0 && declined > 0,
+      s"expected non-zero shuffle bytes, got plain=$plain declined=$declined")
+    val ratio = declined.toDouble / plain.toDouble
+    assert(ratio < 1.10,
+      s"a declined exchange lost host compression: plain=$plain declined=$declined " +
+        f"ratio=$ratio%.4f -- the host-codec bypass is not following the per-exchange decision")
   }
 
   test("GPU kudo compression actually shrinks the bytes written") {

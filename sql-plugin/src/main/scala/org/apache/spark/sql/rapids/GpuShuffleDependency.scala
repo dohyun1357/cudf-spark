@@ -36,6 +36,18 @@ class GpuShuffleDependency[K: ClassTag, V: ClassTag, C: ClassTag](
     shuffleWriterProcessor: ShuffleWriteProcessor = new ShuffleWriteProcessor,
     val useGPUShuffle: Boolean,
     val useMultiThreadedShuffle: Boolean,
+    /**
+     * Whether this shuffle's payload is compressed on the device.
+     *
+     * Carried on the dependency because three places must agree about it and they run in
+     * different processes and phases: the partitioner (does it compress?), the shuffle
+     * writer (does it skip Spark's host codec?), and the shuffle reader (does it skip host
+     * decompression?). Deriving it from configuration independently is not sufficient once
+     * the decision is per exchange -- a declined exchange would write raw payloads while the
+     * writer still skipped the host codec, sending uncompressed bytes to disk where the
+     * baseline had lz4.
+     */
+    val kudoCompressionEnabled: Boolean = false,
     val metrics: Map[String, SQLMetric] = Map.empty)
   extends ShuffleDependency[K, V, C](rdd, partitioner, serializer, keyOrdering,
     aggregator, mapSideCombine, shuffleWriterProcessor) {

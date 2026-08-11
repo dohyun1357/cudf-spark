@@ -619,6 +619,14 @@ object GpuShuffleExchangeExecBase {
       shuffleWriterProcessor = ShuffleExchangeExec.createShuffleWriteProcessor(writeMetrics),
       useGPUShuffle = useGPUShuffle,
       useMultiThreadedShuffle = useMultiThreadedShuffle,
+      // Read back from the BOUND partitioner rather than from the flag passed in: the
+      // partitioner is what actually decides, and GpuSinglePartitioning overrides it to
+      // never compress. Taking the answer from the same object that produces the payload is
+      // what keeps the writer's host-codec bypass in step with what was written.
+      kudoCompressionEnabled = partitioner match {
+        case pt: GpuPartitioning => pt.usesKudoCompression
+        case _ => false
+      },
       metrics = GpuMetric.unwrap(additionalMetrics))
 
     dependency

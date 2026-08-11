@@ -155,14 +155,6 @@ object RapidsShuffleInternalManagerBase extends Logging {
   }
 
   /**
-   * True when this executor produces GPU-compressed kudo shuffle payloads. The codec conf
-   * is startup-only, so this is constant for the lifetime of the executor and the write and
-   * read sides cannot disagree about it.
-   */
-  private lazy val kudoCompressionEnabled: Boolean =
-    new RapidsConf(SparkEnv.get.conf).shuffleKudoCompressionRequested
-
-  /**
    * A SerializerManager identical to the executor's own except that shuffle compression is
    * turned off. The encryption key is still supplied, so IO encryption continues to be
    * applied; simply skipping `wrapStream` would silently drop it.
@@ -183,8 +175,14 @@ object RapidsShuffleInternalManagerBase extends Logging {
    * concatenated, and the reader applies a single `wrapStream` over the whole block, so a
    * block mixing raw and host-compressed records would not be readable.
    */
-  def skipHostCompression(dep: ShuffleDependency[_, _, _]): Boolean =
-    kudoCompressionEnabled && dep.isInstanceOf[GpuShuffleDependency[_, _, _]]
+  def skipHostCompression(dep: ShuffleDependency[_, _, _]): Boolean = dep match {
+    // Read the decision off the dependency rather than re-deriving it from configuration.
+    // Compression is decided per exchange by the map-input prior, so a config-level answer
+    // would skip the host codec for exchanges that never compressed, writing raw payloads
+    // to disk where the baseline had lz4.
+    case gpuDep: GpuShuffleDependency[_, _, _] => gpuDep.kudoCompressionEnabled
+    case _ => false
+  }
 
   /**
    * The SerializerManager to use for a shuffle, bypassing host compression when the payload
