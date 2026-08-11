@@ -885,8 +885,16 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
           }
         }
       }
+      // This reports the bytes about to be consumed from the stream and allocated on the
+      // host, which is what the shuffle reader's BytesInFlightLimiter is bounding. For a
+      // compressed record that is the COMPRESSED length -- readCompressedBatch allocates
+      // exactly that -- not the uncompressed length. Reporting the uncompressed size here
+      // over-charges the limiter by the compression ratio, which both throttles reads and
+      // makes limiter.acquire fail far more often, stranding blocks in the pending state.
+      // The uncompressed size is available separately via
+      // KudoSerializedTableColumn.uncompressedDataLen, which is what coalescing uses.
       nextHeader.map(_.getTotalDataLen.toLong)
-        .orElse(nextCompressed.map(_._1.uncompressedLength))
+        .orElse(nextCompressed.map { case (_, compressedLength) => compressedLength.toLong })
     }
   }
 

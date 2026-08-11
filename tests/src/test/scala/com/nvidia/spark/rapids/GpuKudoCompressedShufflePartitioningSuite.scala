@@ -353,6 +353,39 @@ class GpuKudoCompressedShufflePartitioningSuite extends AnyFunSuite with BeforeA
     }
   }
 
+  test("peeked batch size never exceeds the bytes actually in the stream") {
+    // peekNextBatchSize reports the bytes about to be consumed from the stream, which is
+    // what the shuffle reader's BytesInFlightLimiter bounds. Reporting the UNCOMPRESSED
+    // length for compressed records over-charged it by the compression ratio: reads were
+    // throttled ~3x and limiter.acquire failed far more often, stranding blocks pending and
+    // hanging the reader on Spark-GH. The sum of peeked sizes must therefore stay within the
+    // stream itself; with the bug it exceeded it by roughly the compression ratio.
+    TrampolineUtil.cleanupAnyExistingSession()
+    val conf = createConf()
+    TestUtils.withGpuSparkSession(conf) { spark =>
+      GpuShuffleEnv.init(new RapidsConf(conf))
+      val serializer = createSerializer()
+      val numRows = 50000
+      val (bytes, _) = shuffleRoundTrip(spark, serializer, numRows)
+      assert(containsCompressedFrame(bytes), "test needs at least one compressed record")
+      val dIn = new java.io.DataInputStream(new ByteArrayInputStream(bytes))
+      val iter = new KudoSerializedBatchIterator(dIn, NoopMetric)
+      var peekedTotal = 0L
+      val produced = mutable.ArrayBuffer[ColumnarBatch]()
+      try {
+        while (iter.hasNext) {
+          peekedTotal += iter.peekNextBatchSize().getOrElse(0L)
+          produced.append(iter.next()._2)
+        }
+      } finally {
+        produced.foreach(_.close())
+      }
+      assert(peekedTotal <= bytes.length.toLong,
+        s"peeked sizes summed to $peekedTotal but the stream is only ${bytes.length} bytes; " +
+          "peekNextBatchSize must report on-wire size, not uncompressed size")
+    }
+  }
+
   private val partitionCounts = Table("numPartitions", 1, 2, 4, 20)
 
   test("GPU-compressed kudo shuffle round trip preserves data") {
