@@ -340,9 +340,14 @@ trait GpuPartitioning extends Partitioning {
       // against cudf's 16 MiB maximum and throws, and the slices are only released by
       // compress() taking ownership -- acquiring them first would leak a reference on the
       // whole serialized buffer for every partition on that path.
+      // blockingSync: the readback inside compress() waits on the whole stream, so it lasts
+      // the entire compression, and cudaStreamSynchronize busy-waits. Shuffle payloads are
+      // large and many tasks compress at once, so sleeping instead of spinning returns those
+      // cores to the shuffle writer pool. Measured cost of spinning here: executor CPU
+      // +10500s on NDS-H and +2150s on NDS versus admitting one compression at a time.
       val compressor: BatchedCompressor = _kudoCompressionCodec match {
-        case "lz4" => new BatchedLZ4Compressor(chunkSize, maxCompressionBatchSize)
-        case _ => new BatchedZstdCompressor(chunkSize, maxCompressionBatchSize)
+        case "lz4" => new BatchedLZ4Compressor(chunkSize, maxCompressionBatchSize, true)
+        case _ => new BatchedZstdCompressor(chunkSize, maxCompressionBatchSize, true)
       }
       val inputs: Array[BaseDeviceMemoryBuffer] = included.map { i =>
         dataDev.slice(offsets(i), offsets(i + 1) - offsets(i))
