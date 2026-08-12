@@ -34,12 +34,12 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{ExecSubqueryExpression, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuShuffleDependency}
+import org.apache.spark.sql.rapids.GpuShuffleDependency
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.createAdditionalExchangeMetrics
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 import org.apache.spark.sql.types.DataType
@@ -192,52 +192,23 @@ abstract class GpuShuffleExchangeExecBase(
    * A large-input / small-shuffle leg costs almost nothing, because the compression cost
    * tracks shuffle-WRITE bytes rather than input bytes.
    */
-  private lazy val kudoCompressionScanForced: Boolean = {
-    val codecEnabled = new RapidsConf(child.conf).shuffleKudoCompressionRequested &&
-      gpuOutputPartitioning.compressionCodecAvailable
-    if (!codecEnabled) {
+  private lazy val kudoCompressionEnabled: Boolean = {
+    val rapidsConf = new RapidsConf(child.conf)
+    if (!rapidsConf.shuffleKudoCompressionRequested ||
+        !gpuOutputPartitioning.compressionCodecAvailable) {
       false
     } else {
-      val rc = new RapidsConf(child.conf)
-      // The threshold is per task slot, not absolute: how much shuffle it takes to saturate
-      // cluster IO scales with the cluster, so an absolute byte count silently encodes the
-      // capacity of whichever cluster it was tuned on.
-      val absolute = rc.shuffleKudoCompressionMapInputBytes
-      val threshold = if (absolute >= 0) {
-        absolute
-      } else {
-        val slots = math.max(sparkContext.defaultParallelism, 1)
-        rc.shuffleKudoCompressionMapInputBytesPerSlot * slots
-      }
-      // Reject absurd stats such as a stale Long.MaxValue "no stats" sentinel; real
-      // materialized sizes are far below this (~1PB).
-      val saneStatsCap = BigInt(1L << 50)
-      val estimatedInputBytes = try {
-        child.collectLeaves().map {
-          case scan: GpuFileSourceScanExec
-              if !scan.partitionFilters.exists(ExecSubqueryExpression.hasSubquery) =>
-            val fileBytes = scan.selectedPartitions.map(_.files.map(_.getLen).sum).sum
-            val fullSize = math.max(scan.relation.dataSchema.defaultSize, 1)
-            val projFraction =
-              math.min(scan.requiredSchema.defaultSize.toDouble / fullSize, 1.0)
-            (fileBytes.toDouble * projFraction).toLong
-          case qs: QueryStageExec =>
-            val sz = qs.getRuntimeStatistics.sizeInBytes
-            if (sz < saneStatsCap) sz.toLong else 0L
-          case _ => 0L
-        }.sum
-      } catch {
-        case scala.util.control.NonFatal(_) => 0L
-      }
-      val forced = estimatedInputBytes >= threshold
-      logDebug(s"kudo compression ${if (forced) "engaged" else "declined"} for exchange: " +
-        s"estimated map-side input ${estimatedInputBytes / (1L << 30)}GB vs threshold " +
-        s"${threshold / (1L << 30)}GB")
-      forced
+      val decision = KudoCompressionDecision(
+        child, rapidsConf, sparkContext.defaultParallelism)
+      logDebug(s"kudo compression ${if (decision.enabled) "engaged" else "declined"} " +
+        s"for exchange: estimated map-side input " +
+        s"${decision.estimatedInputBytes / (1L << 30)}GB vs threshold " +
+        s"${decision.thresholdBytes / (1L << 30)}GB")
+      decision.enabled
     }
   }
 
-  private lazy val usesKudoCompression = kudoCompressionScanForced
+  private lazy val usesKudoCompression = kudoCompressionEnabled
   private lazy val kudoMode = {
     val configured = RapidsConf.ShuffleKudoMode.withName(
       RapidsConf.SHUFFLE_KUDO_WRITE_MODE.get(child.conf))
@@ -349,7 +320,7 @@ abstract class GpuShuffleExchangeExecBase(
       opTimeNewShuffleWrite,
       descendantOpTimeMetrics,
       enableOpTimeTrackingRdd,
-      kudoCompressionScanForced)
+      kudoCompressionEnabled)
   }
 
   /**
@@ -480,7 +451,7 @@ object GpuShuffleExchangeExecBase {
       opTimeNewShuffleWrite: Option[GpuMetric] = None,
       descendantOpTimeMetrics: Seq[GpuMetric] = Seq.empty,
       enableOpTimeTrackingRdd: Boolean = true,
-      kudoCompressionScanForced: Boolean = false)
+      kudoCompressionEnabled: Boolean = false)
   : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val isRoundRobin = newPartitioning match {
       case _: GpuRoundRobinPartitioning => true
@@ -517,7 +488,7 @@ object GpuShuffleExchangeExecBase {
         pt.setupDebugMetrics(metrics)
         // Must be set on the BOUND partitioner: getPartitioner rebinds references into a new
         // object, so setting it on the input partitioning would be lost.
-        pt.setKudoCompressionScanForced(kudoCompressionScanForced)
+        pt.setKudoCompressionEnabled(kudoCompressionEnabled)
       case _ =>
     }
     val partitionTime: GpuMetric = metrics(METRIC_SHUFFLE_PARTITION_TIME)

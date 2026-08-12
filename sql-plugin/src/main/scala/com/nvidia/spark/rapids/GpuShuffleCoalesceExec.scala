@@ -25,7 +25,6 @@ import scala.reflect.ClassTag
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, DeviceMemoryBuffer, DeviceMemoryBufferView,
   HostMemoryBuffer, JCudfSerialization, MemoryBuffer, NvtxColor, NvtxRange}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
-import ai.rapids.cudf.nvcomp.{BatchedDecompressor, BatchedLZ4Decompressor, BatchedZstdDecompressor}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.FileUtils.createTempFile
 import com.nvidia.spark.rapids.GpuMetric.{ASYNC_READ_TIME, SYNC_READ_TIME}
@@ -498,10 +497,8 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
                     new DeviceMemoryBufferView(rawDev.getAddress + rawOffsets(i),
                       rawSizes(i)): BaseDeviceMemoryBuffer
                   }
-                  val decompressor: BatchedDecompressor = codec match {
-                    case "lz4" => new BatchedLZ4Decompressor(chunkSize)
-                    case _ => new BatchedZstdDecompressor(chunkSize)
-                  }
+                  val decompressor = KudoCompressionCodec.fromName(codec)
+                    .createDecompressor(chunkSize)
                   decompressor.decompressAsync(inputs, outputs, Cuda.DEFAULT_STREAM)
                 }
                 withResource(DeviceMemoryBuffer.allocate(offsetsBufSize)) { offsetsDev =>
@@ -1069,4 +1066,3 @@ class GpuShuffleCoalesceIterator(iter: Iterator[CoalescedHostResult],
     }
   }
 }
-

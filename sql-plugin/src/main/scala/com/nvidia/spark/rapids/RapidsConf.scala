@@ -2503,8 +2503,8 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.rapids.shuffle.compression.
     .internal()
     .startupOnly()
     .stringConf
-    .checkValues(Set("none", "zstd", "lz4"))
-    .createWithDefault("none")
+    .checkValues(KudoCompressionCodec.configValues)
+    .createWithDefault(KudoCompressionCodec.DisabledName)
 
   val SHUFFLE_KUDO_COMPRESSION_MAP_INPUT_BYTES_PER_SLOT =
     conf("spark.rapids.shuffle.kudo.serializer.compression.mapInputBytesPerSlot")
@@ -4013,7 +4013,7 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
    * host-compressing while the other does not, producing unreadable blocks.
    */
   def shuffleKudoCompressionRequested: Boolean =
-    shuffleKudoCompressionCodec != "none" &&
+    shuffleKudoCompressionCodec != KudoCompressionCodec.DisabledName &&
       shuffleKudoSerializerEnabled &&
       shuffleKudoReadMode == ShuffleKudoMode.GPU &&
       shuffleMultiThreadedWriterThreads > 0 &&

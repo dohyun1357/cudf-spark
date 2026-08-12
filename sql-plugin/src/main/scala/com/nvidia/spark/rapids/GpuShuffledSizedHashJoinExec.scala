@@ -1236,11 +1236,10 @@ object SpillableHostConcatResult {
   def from(batch: ColumnarBatch): SpillableHostConcatResult = {
     require(batch.numCols() == 1, "Batch must have exactly 1 column")
     batch.column(0) match {
-      case col: KudoSerializedTableColumn if col.isCompressed => {
+      case col: KudoSerializedTableColumn if col.isCompressed =>
         // This will be closed
         val buffer = col.spillableKudoTable.getHostBuffer()
         new KudoCompressedSpillableHostConcatResult(col.compressedMeta.get, buffer)
-      }
       case col: KudoSerializedTableColumn => {
         // This will be closed
         val oldKudoTable = col.spillableKudoTable

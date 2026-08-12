@@ -680,22 +680,10 @@ private class KudoGpuSerializerInstance(
  * stream can carry a mix of both and the read side must dispatch per record.
  */
 object KudoCompressedFrame {
-  /** Magic number "KUDZ" in ASCII, distinct from the kudo header magic "KUD0". */
-  val MAGIC: Int = 0x4B55445A
-  /** Magic number "KUDL" for lz4-compressed payloads. */
-  val MAGIC_LZ4: Int = 0x4B55444C
+  def magicFor(codec: String): Int = KudoCompressionCodec.fromName(codec).frameMagic
 
-  def magicFor(codec: String): Int = codec match {
-    case "zstd" => MAGIC
-    case "lz4" => MAGIC_LZ4
-    case other => throw new IllegalArgumentException(s"unknown kudo compression codec: $other")
-  }
-
-  def codecFor(magic: Int): Option[String] = magic match {
-    case MAGIC => Some("zstd")
-    case MAGIC_LZ4 => Some("lz4")
-    case _ => None
-  }
+  def codecFor(magic: Int): Option[String] =
+    KudoCompressionCodec.fromFrameMagic(magic).map(_.name)
 
   /** Frame header bytes preceding the compressed blob. */
   val FRAME_HEADER_BYTES: Long = 4L + 4L + 4L + 8L + 4L
@@ -711,11 +699,13 @@ object KudoCompressedFrame {
  * @param chunkSize uncompressed chunk size that was used by the batched compressor
  */
 case class KudoCompressedMeta(numRows: Int, uncompressedLength: Long, chunkSize: Int,
-    codec: String = "zstd") {
+    codec: String) {
   require(numRows >= 0, s"Invalid KUDZ row count: $numRows")
   require(uncompressedLength > 0,
     s"Invalid KUDZ uncompressed length: $uncompressedLength")
   require(chunkSize > 0, s"Invalid KUDZ chunk size: $chunkSize")
+  require(KudoCompressionCodec.supportedNames.contains(codec),
+    s"Invalid kudo compression codec: $codec")
 }
 
 /**
@@ -799,10 +789,12 @@ object KudoSerializedTableColumn {
 
 class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
   extends BaseSerializedTableIterator {
+  private case class CompressedRecord(meta: KudoCompressedMeta, compressedLength: Int)
+
   private[this] var nextHeader: Option[KudoTableHeader] = None
   // Set instead of nextHeader when the next record is a GPU-compressed kudo record
   // (KudoCompressedFrame). Holds the parsed frame metadata and the compressed length.
-  private[this] var nextCompressed: Option[(KudoCompressedMeta, Int)] = None
+  private[this] var nextCompressed: Option[CompressedRecord] = None
   private[this] var streamClosed: Boolean = false
 
   // When KudoSerializedBatchIterator is often handling small kudo tables, it is more efficient
@@ -871,7 +863,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
               if (compressedLength <= 0) {
                 throw new IOException(s"Invalid compressed kudo length: $compressedLength")
               }
-              nextCompressed = Some((
+              nextCompressed = Some(CompressedRecord(
                 KudoCompressedMeta(numRows, uncompressedLength, chunkSize, codec),
                 compressedLength))
             case Some(_) =>
@@ -894,7 +886,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
       // The uncompressed size is available separately via
       // KudoSerializedTableColumn.uncompressedDataLen, which is what coalescing uses.
       nextHeader.map(_.getTotalDataLen.toLong)
-        .orElse(nextCompressed.map { case (_, compressedLength) => compressedLength.toLong })
+        .orElse(nextCompressed.map(_.compressedLength.toLong))
     }
   }
 
@@ -908,14 +900,14 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
 
   private def readCompressedBatch(): ColumnarBatch = deserTime.ns {
     NvtxRegistry.READ_BATCH {
-      val (meta, compressedLength) = nextCompressed.get
+      val record = nextCompressed.get
       nextCompressed = None
       // Compressed records bypass the shared-buffer optimization: they are decompressed
       // on the device, so the host buffer is short-lived and typically not tiny.
-      val buffer = allocateHostWithRetry(compressedLength)
+      val buffer = allocateHostWithRetry(record.compressedLength)
       closeOnExcept(buffer) { _ =>
-        buffer.copyFromStream(0, dIn, compressedLength)
-        KudoSerializedTableColumn.fromCompressed(meta, buffer)
+        buffer.copyFromStream(0, dIn, record.compressedLength)
+        KudoSerializedTableColumn.fromCompressed(record.meta, buffer)
       }
     }
   }

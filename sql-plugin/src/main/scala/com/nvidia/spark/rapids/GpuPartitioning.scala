@@ -20,7 +20,6 @@ import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, ContiguousTable, Cuda, DeviceMemoryBuffer,
   HostMemoryBuffer, NvtxColor, NvtxRange, Table}
-import ai.rapids.cudf.nvcomp.{BatchedCompressor, BatchedLZ4Compressor, BatchedZstdCompressor}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
@@ -65,7 +64,7 @@ trait GpuPartitioning extends Partitioning {
         GpuPartitioning.supportsKudoCompression(useGpuShuffle, useMtShuffle)) {
       rapidsConf.shuffleKudoCompressionCodec
     } else {
-      "none"
+      KudoCompressionCodec.DisabledName
     }
     (rapidsConf.shuffleParitioningMaxCpuBatchSize,
       rapidsConf.shuffleCompressionMaxBatchMemory,
@@ -94,10 +93,10 @@ trait GpuPartitioning extends Partitioning {
    *
    * Defaults to false: an exchange that never had the prior evaluated does not compress.
    */
-  private var _kudoCompressionScanForced: Boolean = false
+  private var _kudoCompressionEnabled: Boolean = false
 
-  def setKudoCompressionScanForced(forced: Boolean): Unit = {
-    _kudoCompressionScanForced = forced
+  def setKudoCompressionEnabled(enabled: Boolean): Unit = {
+    _kudoCompressionEnabled = enabled
   }
 
   /**
@@ -117,14 +116,15 @@ trait GpuPartitioning extends Partitioning {
    * this particular exchange uses it.
    */
   def usesKudoCompression: Boolean =
-    _kudoCompressionCodec != "none" && _kudoCompressionScanForced
+    _kudoCompressionCodec != KudoCompressionCodec.DisabledName && _kudoCompressionEnabled
 
   /**
    * Whether the codec is configured and the shuffle manager supports it, independent of the
    * per-exchange map-input decision. The exchange uses this to decide whether evaluating the
    * prior is worth doing at all.
    */
-  def compressionCodecAvailable: Boolean = _kudoCompressionCodec != "none"
+  def compressionCodecAvailable: Boolean =
+    _kudoCompressionCodec != KudoCompressionCodec.DisabledName
 
   def usesMultiThreadedShuffle: Boolean = _useMultiThreadedShuffle
 
@@ -277,8 +277,14 @@ trait GpuPartitioning extends Partitioning {
     }
   }
 
-  /** (partitionId, startOffset, endOffset, numRows) within the staged host buffer. */
-  private type SerializedEntry = (Int, Long, Long, Int)
+  /** One serialized partition within a device or staged host buffer. */
+  private case class SerializedEntry(
+      partitionId: Int,
+      startOffset: Long,
+      endOffset: Long,
+      numRows: Int) {
+    def length: Long = endOffset - startOffset
+  }
 
   private def readSerializedOffsets(offsetsHost: HostMemoryBuffer,
       numRegions: Int): Array[Long] = {
@@ -295,7 +301,7 @@ trait GpuPartitioning extends Partitioning {
       rowsPerPartition: Array[Int]): Array[SerializedEntry] = {
     rowsPerPartition.indices.collect {
       case i if rowsPerPartition(i) > 0 =>
-        (i, offsets(i), offsets(i + 1), rowsPerPartition(i))
+        SerializedEntry(i, offsets(i), offsets(i + 1), rowsPerPartition(i))
     }.toArray
   }
 
@@ -353,8 +359,8 @@ trait GpuPartitioning extends Partitioning {
       offsetsHost.copyFromDeviceBuffer(offsetsDev)
       readSerializedOffsets(offsetsHost, rowsPerPartition.length)
     }
-    val included = rowsPerPartition.indices.filter(rowsPerPartition(_) > 0).toArray
-    if (included.isEmpty) {
+    val rawEntries = serializedEntries(offsets, rowsPerPartition)
+    if (rawEntries.isEmpty) {
       return (null, Array.empty)
     }
 
@@ -372,12 +378,10 @@ trait GpuPartitioning extends Partitioning {
       // CPU +13.8% instead of +32% on NDS-H, at a cost of ~2 points of NDS-H wall time. It
       // needs a cudf change, so it is deliberately not a dependency of this feature and is
       // being proposed upstream separately.
-      val compressor: BatchedCompressor = _kudoCompressionCodec match {
-        case "lz4" => new BatchedLZ4Compressor(chunkSize, maxCompressionBatchSize)
-        case _ => new BatchedZstdCompressor(chunkSize, maxCompressionBatchSize)
-      }
-      val inputs: Array[BaseDeviceMemoryBuffer] = included.map { i =>
-        dataDev.slice(offsets(i), offsets(i + 1) - offsets(i))
+      val compressor = KudoCompressionCodec.fromName(_kudoCompressionCodec)
+        .createCompressor(chunkSize, maxCompressionBatchSize)
+      val inputs: Array[BaseDeviceMemoryBuffer] = rawEntries.map { entry =>
+        dataDev.slice(entry.startOffset, entry.length)
           .asInstanceOf[BaseDeviceMemoryBuffer]
       }
       // No extra admission gate: the GPU semaphore already bounds how many tasks are on the
@@ -386,14 +390,14 @@ trait GpuPartitioning extends Partitioning {
       compressor.compress(inputs, Cuda.DEFAULT_STREAM)
     }
     withResource(compressed.toSeq) { _ =>
-      val outputLengths = included.indices.map { k =>
-        val rawLength = offsets(included(k) + 1) - offsets(included(k))
-        val compressedLength = compressed(k).getLength
-        if (compressedLength + frameBytes < rawLength) {
-          frameBytes + compressedLength
-        } else {
-          rawLength
-        }
+      val compressedRecordLengths = compressed.map { buffer =>
+        Math.addExact(frameBytes, buffer.getLength)
+      }
+      val keepCompressed = rawEntries.indices.map { i =>
+        compressedRecordLengths(i) < rawEntries(i).length
+      }.toArray
+      val outputLengths = rawEntries.indices.map { i =>
+        if (keepCompressed(i)) compressedRecordLengths(i) else rawEntries(i).length
       }.toArray
       val totalLength = outputLengths.foldLeft(0L) { (total, length) =>
         Math.addExact(total, length)
@@ -406,22 +410,21 @@ trait GpuPartitioning extends Partitioning {
       closeOnExcept(hostBuffer) { _ =>
         withResource(new NvtxRange("gpuKudoCompressD2H", NvtxColor.PURPLE)) { _ =>
           var outputOffset = 0L
-          val entries = included.indices.map { k =>
-            val partitionId = included(k)
-            val rawLength = offsets(partitionId + 1) - offsets(partitionId)
+          val entries = rawEntries.indices.map { k =>
+            val rawEntry = rawEntries(k)
             val compressedLength = compressed(k).getLength
             val start = outputOffset
-            if (compressedLength + frameBytes < rawLength) {
+            if (keepCompressed(k)) {
               writeCompressedFrameHeader(hostBuffer, outputOffset,
-                rowsPerPartition(partitionId), chunkSize, rawLength, compressedLength.toInt)
+                rawEntry.numRows, chunkSize, rawEntry.length, compressedLength.toInt)
               hostBuffer.copyFromMemoryBufferAsync(outputOffset + frameBytes, compressed(k),
                 0, compressedLength, Cuda.DEFAULT_STREAM)
             } else {
               hostBuffer.copyFromMemoryBufferAsync(outputOffset, dataDev,
-                offsets(partitionId), rawLength, Cuda.DEFAULT_STREAM)
+                rawEntry.startOffset, rawEntry.length, Cuda.DEFAULT_STREAM)
             }
             outputOffset += outputLengths(k)
-            (partitionId, start, outputOffset, rowsPerPartition(partitionId))
+            SerializedEntry(rawEntry.partitionId, start, outputOffset, rawEntry.numRows)
           }.toArray
           Cuda.DEFAULT_STREAM.sync()
           (hostBuffer, entries)
@@ -437,11 +440,12 @@ trait GpuPartitioning extends Partitioning {
     } else {
       NvtxRegistry.GPU_KUDO_SLICE_BUFFERS {
         withResource(hostBuffer) { _ =>
-          entries.map { case (partitionId, start, end, numRows) =>
+          entries.map { entry =>
             val batch = new ColumnarBatch(Array(
-              new SlicedSerializedColumnVector(hostBuffer, start.toInt, end.toInt)))
-            batch.setNumRows(numRows)
-            (batch, partitionId)
+              new SlicedSerializedColumnVector(hostBuffer,
+                entry.startOffset.toInt, entry.endOffset.toInt)))
+            batch.setNumRows(entry.numRows)
+            (batch, entry.partitionId)
           }
         }
       }
